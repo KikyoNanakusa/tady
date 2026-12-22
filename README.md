@@ -144,6 +144,58 @@ Stop the tensorflow-serving after testing to free the GPU Memory.
 ```bash
 docker stop tensorflow-serving
 ```
+
+### Optional NOP benchmark for x86-sok
+
+Run this separate command from the repository root. It reads existing Tady
+`eval.py` outputs and prints JSON to stdout. It does not need the model server,
+change the dataset mask or write to the evaluation or pruning caches.
+
+```sh
+model=instruction_cpp_pangine_lite_all_64lw_64rw_16h_2l_prev000
+gt=data/gt_npz/x86_dataset
+pred=data/eval_strip/x86_dataset/$model
+
+# Use compiler records for the files scored by eval.py.
+uv run --with capstone==5.0.1 --with 'setuptools<81' -m scripts.experiments.eval_padding \
+    -p data/download/x86-dataset -e "$pred" "$gt" > padding-recorded.json
+
+# Use only the published ground truth and the same predictions.
+uv run --with capstone==5.0.1 --with 'setuptools<81' -m scripts.experiments.eval_padding \
+    -i -e "$pred" "$gt" > padding-inferred.json
+
+# Check tree compatibility on all 64-bit samples without predictions.
+uv run --with capstone==5.0.1 --with 'setuptools<81' -m scripts.experiments.eval_padding \
+    -i -j 4 "$gt" > padding-tree.json
+```
+
+Choose one source of candidate intervals. With `-p`, the command reads
+`gtBlock_NAME.pb` next to the corresponding relative path for `NAME.npz`.
+Missing records, mismatched instruction starts and padding overlapping
+instructions are errors. With `-i`, a gap runs from the end of one labeled
+instruction to the next labeled start. Tady and Capstone must agree on the
+preceding instruction length. This estimates padding without compiler records.
+
+Capstone must decode the **entire** interval from its left edge as NOPs.
+Only predictions matching both a NOP start and its length are optional.
+Labeled starts, interior offsets, mixed intervals and truncated NOPs keep
+their original scoring. Capstone 5.0.1 uses `pkg_resources` from setuptools.
+
+* `-e` selects the NPZ files in one model's evaluation directory. Ground truth
+  and block records use matching relative paths. `raw` uses the saved `pred`
+  array. `pruned` uses the saved `scores` and a fresh full-section pruning tree.
+  Both compare `strict` and `nop_optional` on the same predictions. `ignored` is
+  the number of predictions removed from the false positive count. Totals
+  pool counts across files before computing precision, recall and F1.
+* Without `-e`, the command checks structural compatibility only. In either
+  mode, `totals.incompatible` counts files where the pruning tree cannot
+  retain every scored positive under each policy. `unrestricted` permits
+  arbitrary extra starts. `unique` deduplicates ground truth NPZs by SHA-256.
+  `consistent` further requires each Tady length before the final labeled
+  start to be positive and to end at or before the next start.
+* `-b 64` is the default. Use `-b 32` for 32-bit samples. `-j` sets the number
+  of workers (default 1).
+
 ### Baselines
 
 Reproducing the disassembly results is time consuming for those baselines, we provide the `eval_strip_baselines.tar.gz` which stores the disassemble results of the baselines. It should be decompressed to `data/eval_strip`. Of course, feel free to reproduce the results if you have enough resources.
