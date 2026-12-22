@@ -17,6 +17,34 @@ class Disassembler {
   std::unique_ptr<DisassemblerBase> mc_disasm_x86;
   std::unique_ptr<DisassemblerBase> mc_disasm_x64;
 
+  // Intel SDM, Vol. 2, LOCK: only the memory-destination forms are lockable.
+  static bool isLockable(const InternalInstruction &insn) {
+    if (!insn.consumedModRM || modFromModRM(insn.modRM) == 3 ||
+        insn.vectorExtensionType != TYPE_NO_VEX_XOP)
+      return false;
+
+    const auto op = insn.opcode;
+    const auto group = regFromModRM(insn.modRM);
+    if (insn.opcodeType == ONEBYTE) {
+      if (op < 0x38 && (op & 7) <= 1) // ADD, OR, ADC, SBB, AND, SUB, XOR
+        return true;
+      if (op >= 0x80 && op <= 0x83) // Same operations with an immediate
+        return group != 7; // Exclude CMP
+      if (op == 0xf6 || op == 0xf7)
+        return group == 2 || group == 3; // NOT, NEG
+      if (op == 0xfe || op == 0xff)
+        return group <= 1; // INC, DEC
+      return op == 0x86 || op == 0x87; // XCHG
+    }
+    if (insn.opcodeType != TWOBYTE)
+      return false;
+    return op == 0xab || op == 0xb3 || op == 0xbb || // BTS, BTR, BTC
+           (op == 0xba && group >= 5) ||             // Immediate bit index
+           op == 0xb0 || op == 0xb1 ||              // CMPXCHG
+           (op == 0xc7 && group == 1) ||            // CMPXCHG8B/16B
+           op == 0xc0 || op == 0xc1;                // XADD
+  }
+
 public:
   Disassembler() {
     mc_disasm_x86.reset(create_disassembler("i686", "", "", "superset"));
@@ -41,6 +69,8 @@ public:
     }
     Insn.operands = x86OperandSets[Insn.spec->operands];
     Insn.length = Insn.readerCursor - Insn.startLocation;
+    if (Insn.hasLockPrefix && (Insn.length > 15 || !isLockable(Insn)))
+      return std::nullopt;
     return Insn;
   }
 
