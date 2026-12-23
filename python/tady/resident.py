@@ -32,7 +32,7 @@ def read_input(path):
             mode, base = data["use_64_bit"].item(), data["base_addr"].item()
         overlap = (64, 64)  # scripts/experiments/eval.py
     else:
-        code, mode, base = load_text(path)
+        code, mode, base = load_text(path, require_x86=True)
         overlap = (0, 64)  # tady.infer
     if not (code.ndim == 1 and code.size and code.dtype == np.uint8
             and isinstance(mode, bool) and type(base) is int and 0 <= base < 2**64):
@@ -46,6 +46,8 @@ def predict(model, decoder, code, mode, overlap):
     forward = 0.0
     parts = []
     for chunk, mask in zip(chunks, masks, strict=True):
+        if not mask.any():
+            continue
         lengths, _, flow, _ = decoder.superset_disasm(chunk, mode)
         before = perf_counter()
         result = model(byte_sequence=chunk[None, :], use_64_bit=np.array([mode]),
@@ -65,7 +67,7 @@ def predict(model, decoder, code, mode, overlap):
     tree = cpp.PostDominatorTree(successors, cf)
     pruned = np.zeros_like(raw)
     pruned[tree.prune(logits)] = True
-    timing = dict(chunks=len(chunks), forward_s=forward,
+    timing = dict(chunks=len(parts), forward_s=forward,
                   preprocess_s=before_pdt - start - forward,
                   pdt_s=perf_counter() - before_pdt)
     return dict(logits=logits, pred=raw, pruned=pruned), timing

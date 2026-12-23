@@ -166,7 +166,10 @@ to save `000001.npz`, `000002.npz`, etc. Each contains `base_addr`, per-byte
 Use x86 binaries or Tady dataset files ending in `.npz` with `text_array`,
 `use_64_bit` and `base_addr`. Binary inputs use the default code section and
 the (0, 64) byte overlap of `tady.infer`. Dataset inputs use (64, 64) as in
-the published benchmark. Each model call processes one 8,192-byte chunk.
+the published benchmark. The runner checks binary headers for x86 or x86-64.
+NPZ inputs must contain x86 code because they specify only the bitness.
+Each model call processes one 8,192-byte chunk. The `chunks` field counts
+actual model calls. The runner skips chunks with no retained bytes.
 The CPU runner sets both TensorFlow thread pools to two threads and disables
 the XLA platform check for the CUDA-tagged export.
 

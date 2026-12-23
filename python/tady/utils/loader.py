@@ -114,8 +114,14 @@ def chunk_data(byte_sequence, seq_len, sliding_window, gt=None, label_mask=None)
     else:
         return byte_chunks_arr, masks_arr
     
-def load_text(file_path, section_name=None):
+def load_text(file_path, section_name=None, *, require_x86=False):
     binary = lief.parse(str(file_path))
+    if require_x86:
+        if binary is None:
+            raise ValueError(f"Cannot parse binary: {file_path}")
+        arch = binary.abstract.header.architecture
+        if arch not in (lief.Header.ARCHITECTURES.X86, lief.Header.ARCHITECTURES.X86_64):
+            raise ValueError(f"Unsupported architecture: {arch}")
     match binary.format:
         case lief.Binary.FORMATS.ELF:
             name = ".text" if section_name is None else section_name
