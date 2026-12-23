@@ -145,6 +145,40 @@ Stop the tensorflow-serving after testing to free the GPU Memory.
 docker stop tensorflow-serving
 ```
 
+### Resident CPU inference
+
+`tady.resident` loads a local SavedModel once and performs one warm-up pass.
+Use the model directory containing `saved_model.pb`. Run with the Tady Python
+package, its C++ extension, NumPy, LIEF and TensorFlow CPU available.
+
+```sh
+python -m tady.resident -m "$model" -o predictions /bin/ls /bin/true
+printf '%s\n' /bin/ls /bin/true /bin/ls | python -m tady.resident -m "$model"
+```
+
+Without path arguments the process reads one path per line until EOF. Wait for
+the first JSON line (`status=ready`), then send a path and read one JSON line
+per request. A failed input produces an error record. Processing continues and
+the final exit status is 1 if any input failed. Use `-o` with a new directory
+to save `000001.npz`, `000002.npz`, etc. Each contains `base_addr`, per-byte
+`logits`, the raw `pred` mask (logit > 0) and the `pruned` mask after PDT pruning.
+
+Use x86 binaries or Tady dataset files ending in `.npz` with `text_array`,
+`use_64_bit` and `base_addr`. Binary inputs use the default code section and
+the (0, 64) byte overlap of `tady.infer`. Dataset inputs use (64, 64) as in
+the published benchmark. The runner checks binary headers for x86 or x86-64.
+NPZ inputs must contain x86 code because they specify only the bitness.
+Each model call processes one 8,192-byte chunk. The `chunks` field counts
+actual model calls. The runner skips chunks with no retained bytes.
+The CPU runner sets both TensorFlow thread pools to two threads and disables
+the XLA platform check for the CUDA-tagged export.
+
+`load_s` includes TensorFlow import, model loading and decoder setup.
+`warmup_s` includes the initial XLA compilation. Each `total_s` covers input
+reading, feature preparation, synchronized inference and full-section PDT
+postprocessing. It excludes saving predictions and emitting JSON. The fields
+`read_s`, `preprocess_s`, `forward_s` and `pdt_s` separate those stages.
+
 ### Optional NOP benchmark for x86-sok
 
 Run this separate command from the repository root. It reads existing Tady
