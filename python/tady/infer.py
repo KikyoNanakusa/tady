@@ -1,11 +1,11 @@
 import pathlib
 import grpc
-from tady.utils.loader import load_text
+from tady.utils.loader import chunk_data, combine_predictions, load_regions
 from tady import cpp
 import numpy as np
 import tensorflow as tf
 from tensorflow_serving.apis import predict_pb2, prediction_service_pb2_grpc
-from tady.utils.loader import preprocess_binary
+from tady.prune import get_pdt
 
 disassembler = cpp.Disassembler()
 
@@ -67,16 +67,15 @@ def batchify(byte_chunks: np.ndarray, masks: np.ndarray, instr_lens: np.ndarray,
             batch_control_flows = np.pad(batch_control_flows, ((
                 0, pad_size), (0, 0), (0, 0)), mode='constant', constant_values=0)
         batched_byte_chunks.append(np.array(batch_byte_chunks, dtype=np.uint8))
-        batched_masks.append(np.array(batch_masks, dtype=np.bool))
+        batched_masks.append(np.array(batch_masks, dtype=np.bool_))
         batched_instr_lens.append(np.array(batch_instr_lens, dtype=np.uint8))
         batched_control_flows.append(
             np.array(batch_control_flows, dtype=np.int32))
     return batched_byte_chunks, batched_masks, batched_instr_lens, batched_control_flows
 
 
-def process_file(args, path, model, stub, disassembler):
-    byte_chunks, masks, use_64_bit, base_addr = preprocess_binary(
-        path, args.seq_len, section_name=args.section_name)
+def predict_region(code, use_64_bit, model, stub, disassembler, seq_len, batch_size):
+    byte_chunks, masks = chunk_data(code, seq_len, (0, 64))
     batched_instr_lens = []
     batched_control_flows = []
     for sequence in byte_chunks:
@@ -87,22 +86,36 @@ def process_file(args, path, model, stub, disassembler):
     batched_instr_lens = np.array(batched_instr_lens, dtype=np.uint8)
     batched_control_flows = np.array(batched_control_flows, dtype=np.int32)
     batched_byte_chunks, batched_masks, batched_instr_lens, batched_control_flows = batchify(
-        byte_chunks, masks, batched_instr_lens, batched_control_flows, args.batch_size)
+        byte_chunks, masks, batched_instr_lens, batched_control_flows, batch_size)
     logits = []
     for sequence, mask, instr_lens, control_flows in zip(batched_byte_chunks, batched_masks, batched_instr_lens, batched_control_flows):
-        is_64_bit = np.array([use_64_bit] * len(sequence), dtype=np.bool)
+        is_64_bit = np.array([use_64_bit] * len(sequence), dtype=np.bool_)
         result = send_request(stub, model, sequence,
                               is_64_bit, instr_lens, control_flows)
         logits.append(result[mask])
     logits = np.concatenate(logits, axis=0)
-    pred = logits > 0
-    result = {
-        "logits": logits,
-        "pred": pred,
-        "base_addr": np.array(base_addr, dtype=np.uint64),
-    }
-    # print(result)
-    return result
+    if logits.shape != code.shape:
+        raise ValueError("Expected one score per input byte")
+    return {"logits": logits, "pred": logits > 0}
+
+
+def process_file(args, path, model, stub, disassembler, *, use_pdt=False, pdt_cache_path=None):
+    executable_segments = getattr(args, "executable_segments", False)
+    if executable_segments and pdt_cache_path is not None:
+        raise ValueError("A single PDT cache cannot be shared across executable segments")
+    regions = load_regions(path, args.section_name, executable_segments=executable_segments)
+    predictions = []
+    for code, mode, _ in regions:
+        result = predict_region(code, mode, model, stub, disassembler, args.seq_len, args.batch_size)
+        if use_pdt:
+            _, flow_kind, _, successors = disassembler.superset_disasm(code, mode)
+            cf = flow_kind > 1  # Keep the borrowed buffer alive through prune().
+            pdt = get_pdt(successors, cf, pdt_cache_path)
+            pruned = np.zeros_like(result["pred"])
+            pruned[pdt.prune(result["logits"])] = True
+            result["pred_pruned"] = pruned
+        predictions.append(result)
+    return combine_predictions(regions, predictions, executable_segments)
 
 
 def main():
@@ -110,7 +123,10 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--path", type=str, help="Path to the binary file")
     parser.add_argument("--model", type=str, help="Model name")
-    parser.add_argument("--section_name", type=str, help="Section name")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--section_name", type=str, help="Section name")
+    selection.add_argument("-x", dest="executable_segments", action="store_true",
+                           help="process all executable ELF PT_LOAD segments")
     parser.add_argument("--output_path", type=str, help="Output path")
     parser.add_argument("--host", type=str, default="localhost",
                         help="Host of the model server.")

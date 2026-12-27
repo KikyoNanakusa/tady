@@ -8,7 +8,7 @@ from time import perf_counter
 
 import numpy as np
 from tady import cpp
-from tady.utils.loader import chunk_data, load_text
+from tady.utils.loader import chunk_data, combine_predictions, load_regions
 
 
 def load_model(path):
@@ -23,21 +23,23 @@ def load_model(path):
     return tf.saved_model.load(str(path)).signatures["serving_default"]
 
 
-def read_input(path):
+def read_input(path, executable_segments=False):
     if not path.is_file():
         raise FileNotFoundError(path)
     if path.suffix == ".npz":
+        if executable_segments:
+            raise ValueError("-x requires ELF input, not a dataset NPZ")
         with np.load(path, allow_pickle=False) as data:
             code = data["text_array"]
             mode, base = data["use_64_bit"].item(), data["base_addr"].item()
-        overlap = (64, 64)  # scripts/experiments/eval.py
-    else:
-        code, mode, base = load_text(path, require_x86=True)
-        overlap = (0, 64)  # tady.infer
-    if not (code.ndim == 1 and code.size and code.dtype == np.uint8
-            and isinstance(mode, bool) and type(base) is int and 0 <= base < 2**64):
-        raise ValueError("invalid code, mode or base address")
-    return np.ascontiguousarray(code), mode, base, overlap
+        if not (code.ndim == 1 and code.size and code.dtype == np.uint8
+                and isinstance(mode, bool) and type(base) is int and 0 <= base < 2**64):
+            raise ValueError("invalid code, mode or base address")
+        return [(np.ascontiguousarray(code), mode, base)], (64, 64)
+    regions = load_regions(path, executable_segments=executable_segments, require_x86=True)
+    if not regions[0][0].size:
+        raise ValueError("empty code section")
+    return regions, (0, 64)
 
 
 def predict(model, decoder, code, mode, overlap):
@@ -76,6 +78,7 @@ def predict(model, decoder, code, mode, overlap):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("-m", required=True, type=Path, metavar="MODEL", help="SavedModel directory")
+    parser.add_argument("-x", action="store_true", help="process all executable ELF PT_LOAD segments")
     parser.add_argument("-o", type=Path, metavar="DIR", help="new directory for numbered predictions")
     parser.add_argument("paths", nargs="*", help="input paths, or one path per line on stdin")
     args = parser.parse_args()
@@ -97,16 +100,25 @@ def main():
         record = dict(index=index, path=name)
         try:
             start = perf_counter()
-            code, mode, base, overlap = read_input(Path(name))
+            regions, overlap = read_input(Path(name), args.x)
             read = perf_counter()
-            arrays, timing = predict(model, decoder, code, mode, overlap)
+            predictions = []
+            timing = dict(chunks=0, forward_s=0.0, preprocess_s=0.0, pdt_s=0.0)
+            for code, mode, _ in regions:
+                prediction, elapsed = predict(model, decoder, code, mode, overlap)
+                predictions.append(prediction)
+                for key in timing:
+                    timing[key] += elapsed[key]
+            arrays = combine_predictions(regions, predictions, args.x)
+            if args.x:
+                record["segments"] = len(regions)
             record.update(status="ok", total_s=perf_counter() - start, read_s=read - start,
-                          text_bytes=code.size, overlap=overlap, **timing,
+                          text_bytes=arrays["logits"].size, overlap=overlap, **timing,
                           raw_starts=int(arrays["pred"].sum()), pruned_starts=int(arrays["pruned"].sum()))
             if args.o:
                 target = args.o / f"{index:06d}.npz"
                 with target.open("xb") as output:
-                    np.savez(output, base_addr=np.uint64(base), **arrays)
+                    np.savez(output, **arrays)
                 record["output"] = str(target)
         except Exception as exc:
             failed = True

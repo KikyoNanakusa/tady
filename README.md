@@ -179,6 +179,41 @@ reading, feature preparation, synchronized inference and full-section PDT
 postprocessing. It excludes saving predictions and emitting JSON. The fields
 `read_s`, `preprocess_s`, `forward_s` and `pdt_s` separate those stages.
 
+### Executable ELF segments
+
+By default, ELF inference reads `.text`. Use `-x` to read every nonempty
+`PT_LOAD` with `PF_X` in an x86 or x86-64 ELF, including files without
+section headers. Each input starts at `p_vaddr` and covers the `p_filesz`
+bytes stored in the file. This includes padding and any embedded data.
+The loader skips the zero-filled tail up to `p_memsz` and gaps between
+segments. Inference and PDT pruning run independently for each segment.
+
+```sh
+python -m tady.resident -x -m "$model" -o predictions /bin/true
+python -m tady.infer -x --model "$model_name" --path /bin/true --output_path true.npz
+python -m tady.disassemble -x --model "$model_name" --path /bin/true --use_pdt
+```
+
+The last two commands use TensorFlow Serving. The Python functions in
+`tady.disassemble` accept `executable_segments=True`. Segment mode requires
+ELF input and is incompatible with `--section_name` and `--pdt_cache`.
+
+With `-x`, NPZ files replace the single `base_addr` with `segment_bases` and
+`segment_sizes` in program header order. The per-byte arrays use the same
+order. For example, to recover the virtual addresses of raw predictions:
+
+```python
+import numpy as np
+
+with np.load("true.npz") as result:
+    masks = np.split(result["pred"], np.cumsum(result["segment_sizes"])[:-1])
+    for base, mask in zip(result["segment_bases"], masks, strict=True):
+        print([hex(int(base) + int(i)) for i in np.flatnonzero(mask)])
+```
+
+In resident JSON records, `segments` counts selected segments and
+`text_bytes` counts all input bytes across them.
+
 ### Optional NOP benchmark for x86-sok
 
 Run this separate command from the repository root. It reads existing Tady

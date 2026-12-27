@@ -114,14 +114,56 @@ def chunk_data(byte_sequence, seq_len, sliding_window, gt=None, label_mask=None)
     else:
         return byte_chunks_arr, masks_arr
     
-def load_text(file_path, section_name=None, *, require_x86=False):
+def _parse_binary(file_path, require_x86):
     binary = lief.parse(str(file_path))
+    if binary is None:
+        raise ValueError(f"Cannot parse binary: {file_path}")
     if require_x86:
-        if binary is None:
-            raise ValueError(f"Cannot parse binary: {file_path}")
         arch = binary.abstract.header.architecture
         if arch not in (lief.Header.ARCHITECTURES.X86, lief.Header.ARCHITECTURES.X86_64):
             raise ValueError(f"Unsupported architecture: {arch}")
+    return binary
+
+
+def load_regions(file_path, section_name=None, *, executable_segments=False, require_x86=False):
+    """Return independent (bytes, x86 mode, virtual address) inputs."""
+    if not executable_segments:
+        return [load_text(file_path, section_name, require_x86=require_x86)]
+    if section_name is not None:
+        raise ValueError("Cannot select both a section and executable segments")
+    binary = _parse_binary(file_path, require_x86=True)
+    if binary.format != lief.Binary.FORMATS.ELF:
+        raise ValueError("Executable segments require an ELF binary")
+    mode = binary.header.machine_type == lief.ELF.ARCH.X86_64
+    regions = []
+    for segment in binary.segments:
+        if segment.type != lief.ELF.Segment.TYPE.LOAD or not segment.has(lief.ELF.Segment.FLAGS.X):
+            continue
+        size = segment.physical_size
+        if not size:
+            continue
+        data = bytes(segment.content)
+        base = segment.virtual_address
+        if len(data) != size or size > segment.virtual_size or base + size > 2**64:
+            raise ValueError(f"Invalid executable segment at {base:#x}")
+        regions.append((np.frombuffer(data, dtype=np.uint8), mode, base))
+    if not regions:
+        raise ValueError("No file-backed executable PT_LOAD segments")
+    return regions
+
+
+def combine_predictions(regions, predictions, executable_segments):
+    """Pack predictions only after each region has been processed independently."""
+    if not executable_segments:
+        return dict(predictions[0], base_addr=np.array(regions[0][2], dtype=np.uint64))
+    result = {key: np.concatenate([p[key] for p in predictions]) for key in predictions[0]}
+    result["segment_bases"] = np.array([base for _, _, base in regions], dtype=np.uint64)
+    result["segment_sizes"] = np.array([code.size for code, _, _ in regions], dtype=np.int64)
+    return result
+
+
+def load_text(file_path, section_name=None, *, require_x86=False):
+    binary = _parse_binary(file_path, require_x86)
     match binary.format:
         case lief.Binary.FORMATS.ELF:
             name = ".text" if section_name is None else section_name
