@@ -40,6 +40,7 @@ dependencies = [
     "numpy",
     "matplotlib",
     "quokka-project",
+    "scipy<1.16",
 ]
 
 [project.urls]
