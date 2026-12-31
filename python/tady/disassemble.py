@@ -134,6 +134,8 @@ def disassemble(
     seq_len: int = 8192,
     use_pdt: bool = False,
     pdt_cache_path: Optional[pathlib.Path] = None,
+    branch_successors: bool = False,
+    trap_policy: str = "mem_reg",
 ) -> Dict[str, Any]:
     """
     Disassemble a binary using the neural model, with optional PDT pruning.
@@ -143,6 +145,9 @@ def disassemble(
       - pred: raw boolean predictions per byte
       - base_addr: base virtual address of the section
       - pred_pruned: (if use_pdt) predictions after PDT pruning
+
+    With branch_successors, pruning also requires both successors of a selected conditional branch and
+    drops the forced fallthrough of instructions chosen by trap_policy (see tady.closure.may_trap).
     """
     path = pathlib.Path(path)
 
@@ -170,15 +175,19 @@ def disassemble(
             "make sure seq_len and section_name are consistent."
         )
 
-    dis = cpp.Disassembler()
-    _, flow_kind, _, successors = dis.superset_disasm(text_array, use_64_bit)
-    cf = flow_kind > 1
+    if branch_successors:
+        from tady.closure import prune
+        pruned_pred, _ = prune(text_array, use_64_bit, result["logits"], trap_policy)
+    else:
+        dis = cpp.Disassembler()
+        _, flow_kind, _, successors = dis.superset_disasm(text_array, use_64_bit)
+        cf = flow_kind > 1
 
-    pdt = get_pdt(successors, cf, pdt_cache_path)
-    pruned_indices = pdt.prune(result["logits"])
+        pdt = get_pdt(successors, cf, pdt_cache_path)
+        pruned_indices = pdt.prune(result["logits"])
 
-    pruned_pred = np.zeros_like(result["pred"], dtype=np.bool_)
-    pruned_pred[pruned_indices] = True
+        pruned_pred = np.zeros_like(result["pred"], dtype=np.bool_)
+        pruned_pred[pruned_indices] = True
 
     result["pred_pruned"] = pruned_pred
     # For convenience, also expose the base address as uint64 scalar
@@ -247,6 +256,17 @@ def main() -> None:
         help="If set, apply PDT-based pruning to the model predictions.",
     )
     parser.add_argument(
+        "--branch_successors",
+        action="store_true",
+        help="With --use_pdt, also require both successors of a selected conditional branch.",
+    )
+    parser.add_argument(
+        "--trap_policy",
+        default="mem_reg",
+        choices=["none", "dead_end", "div", "mem_reg"],
+        help="Instructions whose fallthrough is not forced under --branch_successors.",
+    )
+    parser.add_argument(
         "--pdt_cache",
         type=str,
         default=None,
@@ -268,6 +288,8 @@ def main() -> None:
         seq_len=args.seq_len,
         use_pdt=args.use_pdt,
         pdt_cache_path=pdt_cache_path,
+        branch_successors=args.branch_successors,
+        trap_policy=args.trap_policy,
     )
 
     if args.output_path is not None:

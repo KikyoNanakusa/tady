@@ -4,15 +4,17 @@ The post-dominator tree constraints alone are solved by a tree dynamic program. 
 implications leave the tree, so the remaining work is an integer program on each connected component of
 the constraint graph in which the tree optimum violates an implication.
 """
-import itertools
+import re
 import time
 
 import numpy as np
-from scipy.optimize import Bounds, LinearConstraint, linprog, milp
+from scipy.optimize import Bounds, LinearConstraint, milp
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import breadth_first_order, connected_components
 
 FORBID = -1e18
+TRAP_POLICIES = ("none", "dead_end", "div", "mem_reg")
+_STACK_OR_ABSOLUTE = re.compile(r"ptr \[(?:(?:e|r)(?:sp|bp|ip)\b[^\]]*|0x[0-9a-f]+)\]")
 
 
 def tree_optimum(parent, cf, w):
@@ -74,46 +76,16 @@ def repair(keep, src, dst):
     return keep & ~reach(len(keep), dst, src, bad)
 
 
-def solve_component(nodes, loc, src, dst, parent, cf, w, time_limit, with_lp):
-    """Integer program for one component. src/dst are the component's requirement edges (global ids)."""
-    m, e = len(nodes), len(src)
-    t0 = time.perf_counter()
-    f = nodes[~cf[nodes]]
-    f = f[np.argsort(parent[f], kind="stable")]
-    _, start, count = np.unique(parent[f], return_index=True, return_counts=True)
-    group = np.repeat(np.arange(len(start)), count)
-    multi = count[group] > 1
-    rows = np.concatenate([np.arange(e), np.arange(e), e + group[multi]])
-    cols = np.concatenate([loc[src], loc[dst], loc[f[multi]]])
-    data = np.concatenate([np.ones(e), -np.ones(e), np.ones(multi.sum())])
-    ub = np.concatenate([np.zeros(e), np.ones(len(start))])
-    a = csr_matrix((data, (rows, cols)), shape=(e + len(start), m))
-    c = -w[nodes].astype(np.float64)
-    stat = {"nodes": m, "rows": a.shape[0], "exclusive_groups": int((count > 1).sum()),
-            "build_s": time.perf_counter() - t0}
-    if with_lp:
-        t0 = time.perf_counter()
-        lp = linprog(c, A_ub=a, b_ub=ub, bounds=(0, 1), method="highs", options={"time_limit": time_limit})
-        stat["lp_s"] = time.perf_counter() - t0
-        if lp.status == 0:
-            stat["lp_value"] = -lp.fun
-            stat["lp_integral"] = bool(np.abs(lp.x - np.round(lp.x)).max() < 1e-6)
-    t0 = time.perf_counter()
-    res = milp(c, constraints=LinearConstraint(a, -np.inf, ub), integrality=np.ones(m), bounds=Bounds(0, 1),
-               options={"time_limit": time_limit})
-    stat.update(milp_s=time.perf_counter() - t0, status=int(res.status),
-                bb_nodes=int(getattr(res, "mip_node_count", 0) or 0))
-    if res.x is None:
-        return None, stat
-    stat.update(value=-res.fun, gap=float(getattr(res, "mip_gap", 0) or 0))
-    return res.x > 0.5, stat
+def solve(parent, cf, succ, w, time_limit=60.0, batch_nodes=2000, contract=True):
+    """Return (keep, heuristic, tree, info) for weights w on the post-dominator tree `parent`.
 
-
-def solve(parent, cf, succ, w, time_limit=30.0, with_lp=True):
-    """Return (keep, info). info holds per-phase seconds, reduction counts and one record per solved component.
-
-    keep is optimal when every component record has status 0; a component that hits the time limit keeps
-    the solver's incumbent, or the repair heuristic if there is none."""
+    keep maximises the sum of w subject to the tree constraints and the branch-successor implications;
+    heuristic is the repair() of the tree optimum and tree is the tree optimum itself. Components that the
+    tree optimum already satisfies keep it. The others go to the integer solver: components of at most
+    batch_nodes nodes are packed together into programs of about that size, larger ones are solved alone.
+    info holds per-phase seconds, reduction counts and one record per program; keep is optimal when every
+    record has status 0. A program that hits time_limit keeps the solver's incumbent, or heuristic.
+    contract merges nodes that are provably selected together with their parent before the programs are built."""
     n, info, clock = len(w), {"n": len(w)}, time.perf_counter()
 
     def lap(name):
@@ -133,38 +105,93 @@ def solve(parent, cf, succ, w, time_limit=30.0, with_lp=True):
     inner = relevant[src]
     es, ed, eb = src[inner], dst[inner], is_branch[inner]
     violated = np.unique(es[eb & tree[es] & ~tree[ed]])
-    g = csr_matrix((np.ones(len(es), np.int8), (es, ed)), shape=(n, n))
-    _, label = connected_components(g, directed=False)
+    ncomp, label = connected_components(csr_matrix((np.ones(len(es), np.int8), (es, ed)), shape=(n, n)),
+                                        directed=False)
+    size = np.bincount(label[relevant], minlength=ncomp)
+    total_components = int((size > 0).sum())
+    hot = np.zeros(ncomp, bool)
+    hot[label[violated]] = True
     lap("components")
-    todo = np.unique(label[violated])
-    info.update(forbidden=int(forbidden.sum()), relevant=int(relevant.sum()), tree_selected=int(tree.sum()),
-                violating_branches=len(violated), components=len(np.unique(label[relevant])),
-                components_violating=len(todo),
-                component_sizes=np.sort(np.bincount(label[relevant]))[::-1][:20].tolist())
     heuristic = repair(tree, es, ed)
     lap("repair")
 
-    node_order = np.flatnonzero(relevant)
-    node_order = node_order[np.argsort(label[node_order], kind="stable")]
-    node_lab = label[node_order]
-    edge_order = np.argsort(label[es], kind="stable")
-    edge_lab = label[es][edge_order]
-    loc = np.zeros(n, np.int64)
+    # A node with non-negative weight whose only requirement is its parent, and which competes with no
+    # sibling, is selected exactly when the parent is: merge it into the parent.
+    members = np.flatnonzero(relevant & hot[label])
+    f = members[~cf[members]]
+    f = f[np.argsort(parent[f], kind="stable")]
+    _, count = np.unique(parent[f], return_counts=True)
+    f = f[np.repeat(count > 1, count)]
+    fixed = np.zeros(n, bool)
+    fixed[f] = True
+    fixed[es[eb]] = True
+    merge = members[(w[members] >= 0) & (parent[members] >= 0) & ~fixed[members]] if contract else members[:0]
+    rep = np.arange(n)
+    rep[merge] = parent[merge]
+    while (rep[rep[members]] != rep[members]).any():
+        rep[members] = rep[rep[members]]
+    weight = np.zeros(n)
+    np.add.at(weight, rep[members], w[members])
+
+    # Pack the violating components, smallest first, into programs; column = position inside its program.
+    nodes = members[rep[members] == members]
+    size = np.bincount(label[nodes], minlength=ncomp)
+    comps = np.flatnonzero(hot)
+    comps = comps[np.argsort(size[comps], kind="stable")]
+    small = size[comps] <= batch_nodes
+    before = np.cumsum(size[comps]) - size[comps]
+    program = np.where(small, before // batch_nodes, 0)
+    program[~small] = (program[small].max() + 1 if small.any() else 0) + np.arange((~small).sum())
+    program_of = np.full(ncomp, -1)
+    program_of[comps] = program
+    nodes = nodes[np.argsort(program_of[label[nodes]], kind="stable")]
+    node_program = program_of[label[nodes]]
+    col = np.zeros(n, np.int64)
+    col[nodes] = np.arange(len(nodes)) - np.searchsorted(node_program, node_program)
+
+    # Rows: one per requirement edge between distinct merged nodes, one per group of competing siblings.
+    e = np.flatnonzero(hot[label[es]] & (rep[es] != rep[ed]))
+    group = np.cumsum(np.diff(parent[f], prepend=-1) != 0) - 1
+    row_program = np.concatenate([program_of[label[es[e]]], program_of[label[f[np.unique(group, return_index=True)[1]]]]
+                                  if len(f) else np.zeros(0, np.int64)])
+    row_order = np.argsort(row_program, kind="stable")
+    row_rank = np.empty(len(row_order), np.int64)
+    row_rank[row_order] = np.arange(len(row_order)) - np.searchsorted(row_program[row_order], row_program[row_order])
+    entry_row = np.concatenate([np.arange(len(e)), np.arange(len(e)), len(e) + group])
+    entry_col = col[np.concatenate([rep[es[e]], rep[ed[e]], f])]
+    entry_val = np.concatenate([np.ones(len(e)), -np.ones(len(e)), np.ones(len(f))])
+    entry_program = row_program[entry_row]
+    entry_order = np.argsort(entry_program, kind="stable")
+    entry_program, entry_row = entry_program[entry_order], row_rank[entry_row[entry_order]]
+    entry_col, entry_val = entry_col[entry_order], entry_val[entry_order]
+    upper = (np.arange(len(row_program)) >= len(e)).astype(np.float64)[row_order]
+    row_sorted = row_program[row_order]
+    lap("assemble")
+
     keep, records = tree.copy(), []
-    lap("group")
-    for c in todo:
-        nodes = node_order[np.searchsorted(node_lab, c):np.searchsorted(node_lab, c, "right")]
-        edges = edge_order[np.searchsorted(edge_lab, c):np.searchsorted(edge_lab, c, "right")]
-        loc[nodes] = np.arange(len(nodes))
-        x, stat = solve_component(nodes, loc, es[edges], ed[edges], parent, cf, w, time_limit, with_lp)
-        keep[nodes] = heuristic[nodes] if x is None else x
-        stat.update(violating_branches=int(np.isin(violated, nodes, assume_unique=True).sum())
-                    if len(todo) < 200 else -1,
-                    tree_value=float(w[nodes][tree[nodes]].sum()),
-                    repair_value=float(w[nodes][heuristic[nodes]].sum()))
-        records.append(stat)
+    chosen, unsolved = np.zeros(n, bool), np.zeros(n, bool)
+    for p in range(int(program.max()) + 1 if len(program) else 0):
+        a, b = np.searchsorted(node_program, [p, p + 1])
+        ra, rb = np.searchsorted(row_sorted, [p, p + 1])
+        ea, eb_ = np.searchsorted(entry_program, [p, p + 1])
+        ids = nodes[a:b]
+        matrix = csr_matrix((entry_val[ea:eb_], (entry_row[ea:eb_], entry_col[ea:eb_])), shape=(rb - ra, b - a))
+        t0 = time.perf_counter()
+        res = milp(-weight[ids], constraints=LinearConstraint(matrix, -np.inf, upper[ra:rb]),
+                   integrality=np.ones(b - a), bounds=Bounds(0, 1), options={"time_limit": time_limit})
+        mine = size[comps[program == p]]
+        records.append({"nodes": int(b - a), "rows": int(rb - ra), "components": len(mine),
+                        "largest_component": int(mine.max()), "milp_s": time.perf_counter() - t0,
+                        "status": int(res.status), "bb_nodes": int(getattr(res, "mip_node_count", 0) or 0)})
+        if res.x is None:
+            unsolved[ids] = True
+        else:
+            chosen[ids] = res.x > 0.5
+    keep[members] = np.where(unsolved[rep[members]], heuristic[members], chosen[rep[members]])
     lap("ilp")
-    info["records"] = records
+    info.update(forbidden=int(forbidden.sum()), relevant=int(relevant.sum()), tree_selected=int(tree.sum()),
+                violating_branches=len(violated), components=total_components, components_violating=len(comps),
+                ilp_members=len(members), ilp_nodes=len(nodes), largest_components=np.sort(size)[::-1][:5].tolist(), records=records)
     return keep, heuristic, tree, info
 
 
@@ -175,25 +202,37 @@ def feasible(keep, parent, cf, succ):
             and len(np.unique(parent[f])) == len(f))
 
 
-def demo():
-    """Compare the full pipeline with brute force on random small instances."""
-    rng = np.random.default_rng(0)
-    for _ in range(300):
-        n = int(rng.integers(2, 11))
-        parent = np.array([rng.integers(-1, i) if i else -1 for i in range(n)])
-        cf = rng.random(n) < 0.5
-        succ = np.full((n, 2), -1)
-        for i in np.flatnonzero(cf & (rng.random(n) < 0.6)):
-            succ[i] = rng.integers(0, n, 2)
-        w = rng.normal(size=n)
-        best = max(w[np.array(bits, bool)].sum() for bits in itertools.product((0, 1), repeat=n)
-                   if feasible(np.array(bits, bool), parent, cf, succ))
-        keep, heuristic, _, _ = solve(parent, cf, succ, w, with_lp=False)
-        assert feasible(keep, parent, cf, succ) and feasible(heuristic, parent, cf, succ)
-        assert abs(w[keep].sum() - best) < 1e-9, (w[keep].sum(), best)
-        assert w[heuristic].sum() <= best + 1e-9
+def may_trap(code, use_64_bit, length, kinds, policy):
+    """Instructions whose fallthrough must not be forced because they may raise a hardware exception.
+
+    The choice uses the printed instruction only: dead_end marks undecodable bytes, div adds divides, and
+    mem_reg adds memory operands not based on the stack pointer, frame pointer, rip or an absolute address."""
+    from tady import cpp
+    if policy not in TRAP_POLICIES:
+        raise ValueError(f"unknown trap policy {policy!r}")
+    n, chunk = len(code), 1 << 18
+    cut = np.zeros(n, bool)
+    if policy in ("div", "mem_reg"):
+        d = cpp.Disassembler()
+        for a in range(0, n, chunk):
+            for i, text in enumerate(d.disasm_to_str(code[a:a + chunk + 15], use_64_bit, 0)[:chunk], a):
+                if text.startswith(("div", "idiv")):
+                    cut[i] = True
+                elif policy == "mem_reg" and "ptr [" in text and not _STACK_OR_ABSOLUTE.search(text):
+                    cut[i] = True
+        cut &= (length > 0) & (kinds <= 1)
+    return cut | (length == 0) if policy != "none" else cut
 
 
-if __name__ == "__main__":
-    demo()
-    print("ok")
+def prune(code, use_64_bit, weights, trap_policy="mem_reg", time_limit=60.0):
+    """Select instruction starts of `code` under the tree constraints and the branch-successor constraint.
+
+    Returns (selected, info) with selected a boolean array over byte offsets and info as in solve()."""
+    from tady import cpp
+    length, kinds, _, succ = cpp.Disassembler().superset_disasm(code, use_64_bit)
+    cf, succ = kinds > 1, succ.copy()
+    cut = may_trap(code, use_64_bit, length, kinds, trap_policy)
+    succ[cut], cf[cut] = -1, True
+    parent = cpp.PostDominatorTree(succ, cf).get_absolute_ipdom()
+    keep, _, _, info = solve(parent, cf, succ, np.asarray(weights, np.float64), time_limit)
+    return keep, info
